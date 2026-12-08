@@ -4,13 +4,10 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
-
-
-
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from utils.io import find_file, update_pipeline_run, write_parquet, log_pipeline_run, discover_files, extract_year_month, next_pipeline_id
+from utils.io import normalize_month_label
 from utils.validation.schema_validation import validate_schema
 from utils.validation.data_validation import (
     calculate_filter_impact,
@@ -30,6 +27,7 @@ def process(
     settings_path: str,
     p_id: str | None = None,
 ) -> None:
+    month_label = normalize_month_label(month_label)
     settings = yaml.safe_load(open(settings_path))
     source_dir = Path(settings["source"]["othaim"]) / str(year)
     silver_dir = Path(settings["output"]["silver"]) / "Othaim"
@@ -63,13 +61,22 @@ def process(
         db_path, discover_run_id, "success", source_file_name=source_file_name,
     )
 
-    sheet_name, error = check_expected_sheet(file_path, expected_sheets=("Sheet1",), retailer="Othaim")
+    read_run_id = log_pipeline_run(
+        db_path, "Othaim", year, month_label,
+        stage="source_read", status="running", p_id=p_id,
+        source_file_name=source_file_name,
+    )
+    sheet_name, error = check_expected_sheet(
+        file_path, expected_sheets=("Sheet1",), retailer="Othaim"
+    )
     if sheet_name is None:
+        update_pipeline_run(db_path, read_run_id, "failed", error_msg=error)
         print(f"[FAIL] {error}")
         return
     
-    layout, layout_error = check_layout(file_path,"Othaim",sheet_name=sheet_name)
+    layout, layout_error = check_layout(file_path, "Othaim", sheet_name=sheet_name)
     if not layout:
+        update_pipeline_run(db_path, read_run_id, "failed", error_msg=layout_error)
         print(f"[FAIL] {layout_error}")
         return
 
@@ -77,11 +84,6 @@ def process(
     print(f"[READ] {file_path}")
 
     # 2. Read raw
-    read_run_id = log_pipeline_run(
-        db_path, "Othaim", year, month_label,
-        stage="source_read", status="running", p_id=p_id,
-        source_file_name=source_file_name,
-    )
     try:
         raw = pd.read_excel(file_path, header=None, engine="calamine")
     except Exception as exc:

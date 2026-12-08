@@ -1,3 +1,6 @@
+import json
+import os
+
 import duckdb
 import polars as pl
 import pandas as pd
@@ -5,11 +8,23 @@ from pathlib import Path
 import logging
 
 logger = logging.getLogger(__name__)
+PIPELINE_EVENT_PREFIX = "__PIPELINE_EVENT__"
+
+
+def _emit_pipeline_event(event: str, row: dict) -> None:
+    """Send a committed pipeline log row to an opted-in stdout consumer."""
+    if os.environ.get("PIPELINE_EVENT_STREAM") != "1":
+        return
+    print(
+        PIPELINE_EVENT_PREFIX + json.dumps({"event": event, "row": row}, default=str),
+        flush=True,
+    )
 
 
 from utils.validation.source_files_validation import (
     check_source_directory,
     find_duplicate_periods,
+    normalize_month_label,
     parse_source_period,
     validate_file_extensions,
 )
@@ -113,9 +128,9 @@ def extract_year_month(file_path: str) -> tuple[int, str]:
     the last dash or underscore.
 
     "Othaim Data - May 2026.xlsb"       → (2026, "May")
-    "Halwani Data_July 2026.xlsx"       → (2026, "July")
+    "Halwani Data_July 2026.xlsx"       → (2026, "Jul")
     "Halawani Brothers - Mar 2026.csv"  → (2026, "Mar")
-    "Othaim Data - July_26.xlsb"        → (2026, "July")
+    "Othaim Data - July_26.xlsb"        → (2026, "Jul")
     "Othaim Data - Aug'26.xlsb"         → (2026, "Aug")
     """
     stem = Path(file_path).stem
@@ -123,8 +138,9 @@ def extract_year_month(file_path: str) -> tuple[int, str]:
     last_part = stem.replace("_", " ").replace("'", " ").rsplit(" ", 2)[-2:]
     # last_part is now e.g. ["May", "2026"] or ["July", "26"]
     if len(last_part) < 2:
-        return pd.Timestamp.now().year, last_part[0] if last_part else "Unknown"
-    month = last_part[0]
+        month = normalize_month_label(last_part[0]) if last_part else "Unknown"
+        return pd.Timestamp.now().year, month
+    month = normalize_month_label(last_part[0])
     year_str = last_part[1] if last_part[1].isdigit() else str(pd.Timestamp.now().year)
     year = int(year_str) if len(year_str) == 4 else 2000 + int(year_str)
     return year, month
@@ -181,7 +197,7 @@ def write_parquet(df: pl.DataFrame | pd.DataFrame, output_path: str) -> str:
 
 
 def next_pipeline_id(db_path: str) -> str:
-    """Allocate the next sequential ID shared by the stages of one run."""
+    """Persist and return a new sequential ID shared by one run's stages."""
     con = duckdb.connect(db_path)
     try:
         table_exists = con.execute(
@@ -212,13 +228,41 @@ def next_pipeline_id(db_path: str) -> str:
                     """
                 ).fetchone()[0]
 
+        # Keep allocations independently of stage rows. If a run crashes before
+        # it can write its first stage row, that run's ID must still be consumed.
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS pipeline_run_allocations (
+                p_id BIGINT PRIMARY KEY,
+                allocated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        highest_allocated_id = con.execute(
+            "SELECT COALESCE(MAX(p_id), 0) FROM pipeline_run_allocations"
+        ).fetchone()[0]
+        highest_existing_id = max(
+            int(highest_existing_id or 0),
+            int(highest_allocated_id or 0),
+        )
+
         sequence_start = int(highest_existing_id) + 1
         con.execute(
-            f"CREATE SEQUENCE IF NOT EXISTS pipeline_parent_run_seq START {sequence_start}"
+            f"CREATE SEQUENCE IF NOT EXISTS pipeline_parent_run_seq_v2 START {sequence_start}"
         )
-        return str(con.execute(
-            "SELECT nextval('pipeline_parent_run_seq')"
+        allocated_id = int(con.execute(
+            "SELECT nextval('pipeline_parent_run_seq_v2')"
         ).fetchone()[0])
+
+        # Advance past any legacy/manual p_id values that predate this allocator.
+        while allocated_id <= highest_existing_id:
+            allocated_id = int(con.execute(
+                "SELECT nextval('pipeline_parent_run_seq_v2')"
+            ).fetchone()[0])
+
+        con.execute(
+            "INSERT INTO pipeline_run_allocations (p_id) VALUES (?)",
+            [allocated_id],
+        )
+        return str(allocated_id)
     finally:
         con.close()
 
@@ -241,7 +285,7 @@ def log_pipeline_run(
     Insert a row into the pipeline_runs table in DuckDB.
     Creates the table if it doesn't exist yet.
 
-    status: 'running' | 'success' | 'failed' | 'skipped'
+    status: 'running' | 'success' | 'failed' | 'skipped' | 'needs_mapping'
     """
     con = duckdb.connect(db_path)
 
@@ -306,13 +350,21 @@ def log_pipeline_run(
              started_at, completed_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP,
                 CASE WHEN ? = 'running' THEN NULL ELSE CURRENT_TIMESTAMP END)
-        RETURNING run_id
+        RETURNING run_id, p_id, retailer, year, month, stage, status,
+                  source_file_name, error_message, dbt_invocation_id,
+                  dbt_model_name, started_at, completed_at, duration_seconds
     """, [
         retailer, year, month, stage, status, p_id, source_file_name, error_msg,
         dbt_invocation_id, dbt_model_name, duration_seconds, status,
     ]).fetchone()
 
     con.close()
+    event_columns = (
+        "run_id", "p_id", "retailer", "year", "month", "stage", "status",
+        "source_file_name", "error_message", "dbt_invocation_id",
+        "dbt_model_name", "started_at", "completed_at", "duration_seconds",
+    )
+    _emit_pipeline_event("insert", dict(zip(event_columns, result)))
     return result[0]
 
 
@@ -332,7 +384,7 @@ def update_pipeline_run(
     reaches a terminal status. If an error message is provided, it replaces
     the row's existing error message.
     """
-    allowed_statuses = {"running", "success", "failed", "skipped"}
+    allowed_statuses = {"running", "success", "failed", "skipped", "needs_mapping"}
     if status not in allowed_statuses:
         raise ValueError(
             f"Unsupported pipeline status {status!r}; "
@@ -357,7 +409,9 @@ def update_pipeline_run(
                 END,
                 completed_at = CASE WHEN ? = 'running' THEN NULL ELSE CURRENT_TIMESTAMP END
             WHERE run_id = ?
-            RETURNING run_id
+            RETURNING run_id, p_id, retailer, year, month, stage, status,
+                      source_file_name, error_message, dbt_invocation_id,
+                      dbt_model_name, started_at, completed_at, duration_seconds
             """,
             [status, error_msg, source_file_name, dbt_invocation_id, dbt_model_name,
              status, duration_seconds, status, run_id],
@@ -367,3 +421,10 @@ def update_pipeline_run(
             raise ValueError(f"No pipeline_runs row found for run_id={run_id}")
     finally:
         con.close()
+
+    event_columns = (
+        "run_id", "p_id", "retailer", "year", "month", "stage", "status",
+        "source_file_name", "error_message", "dbt_invocation_id",
+        "dbt_model_name", "started_at", "completed_at", "duration_seconds",
+    )
+    _emit_pipeline_event("update", dict(zip(event_columns, result)))

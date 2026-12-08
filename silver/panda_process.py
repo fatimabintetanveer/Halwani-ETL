@@ -10,6 +10,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from utils.io import find_file, update_pipeline_run, write_parquet, log_pipeline_run, discover_files, extract_year_month, next_pipeline_id
+from utils.io import normalize_month_label
 from utils.validation.schema_validation import validate_schema
 from utils.validation.data_validation import (
     calculate_filter_impact,
@@ -30,6 +31,7 @@ def process(
     p_id: str | None = None,
 ) -> None:
     """Process one Panda CSV file for a given year and month."""
+    month_label = normalize_month_label(month_label)
     t0 = time.time()
     settings = yaml.safe_load(open(settings_path))
     source_dir = Path(settings["source"]["panda"]) / str(year)
@@ -64,19 +66,20 @@ def process(
         db_path, discover_run_id, "success", source_file_name=source_file_name,
     )
 
-    layout, layout_error = check_layout(file_path,"Panda")
+    read_run_id = log_pipeline_run(
+        db_path, "Panda", year, month_label,
+        stage="source_read", status="running", p_id=p_id,
+        source_file_name=source_file_name,
+    )
+    layout, layout_error = check_layout(file_path, "Panda")
     if not layout:
+        update_pipeline_run(db_path, read_run_id, "failed", error_msg=layout_error)
         print(f"[FAIL] {layout_error}")
         return
 
     print(f"[READ] {Path(file_path).name}")
 
     # 2. Read raw
-    read_run_id = log_pipeline_run(
-        db_path, "Panda", year, month_label,
-        stage="source_read", status="running", p_id=p_id,
-        source_file_name=source_file_name,
-    )
     try:
         df = pl.read_csv(
             file_path,

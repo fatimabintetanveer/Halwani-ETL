@@ -1,6 +1,8 @@
 import duckdb
 from pathlib import Path
 
+from utils.validation.source_files_validation import find_duplicate_periods
+
 
 def refresh_silver_views(db_path: str, silver_dir: str, retailer: str = None) -> None:
     """
@@ -19,6 +21,18 @@ def refresh_silver_views(db_path: str, silver_dir: str, retailer: str = None) ->
         name = retailer_dir.name
         view_name = f"silver_{name.lower()}"
         parquet_files = sorted(retailer_dir.rglob("*.parquet"))
+
+        duplicate_periods = find_duplicate_periods(parquet_files, name)
+        if duplicate_periods:
+            duplicate_details = "; ".join(
+                f"{period}: {', '.join(path.name for path in paths)}"
+                for period, paths in duplicate_periods.items()
+            )
+            raise ValueError(
+                f"Duplicate Silver Parquet periods detected for {name}: "
+                f"{duplicate_details}. Remove or rename the duplicate output "
+                "before refreshing the Silver view."
+            )
 
         if not parquet_files:
             continue

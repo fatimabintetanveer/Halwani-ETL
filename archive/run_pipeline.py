@@ -10,7 +10,7 @@ from silver.othaim_process import process as othaim_process
 from silver.tamimi_process import process as tamimi_process
 from silver.panda_process import process as panda_process
 from silver.lulu_process import process as lulu_process
-from utils.io import discover_files, extract_year_month
+from utils.io import discover_files, extract_year_month, normalize_month_label
 from utils.views import refresh_silver_views, build_unified_silver
 
 # Registry: retailer name → process function
@@ -32,6 +32,12 @@ def main() -> None:
     parser.add_argument("--config", default="config/schemas")
     parser.add_argument("--settings", default="config/settings.yaml")
     args = parser.parse_args()
+
+    if args.month:
+        try:
+            args.month = normalize_month_label(args.month)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     process_fn = ADAPTERS[args.retailer]
     retailer_key = args.retailer.lower()
@@ -60,9 +66,9 @@ def main() -> None:
     else:
         parser.error("Use --all, --year only, or both --year and --month")
 
-    # Refresh DuckDB views for the processed retailer
+    # Refresh every retailer view before rebuilding the unified Silver view.
     settings = yaml.safe_load(open(args.settings))
-    refresh_silver_views(settings["duckdb"]["path"], settings["output"]["silver"], args.retailer)
+    refresh_silver_views(settings["duckdb"]["path"], settings["output"]["silver"])
     build_unified_silver(settings["duckdb"]["path"])
 
 

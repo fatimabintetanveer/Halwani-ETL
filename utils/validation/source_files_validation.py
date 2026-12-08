@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import calendar
 import logging
 import re
 from collections import defaultdict
@@ -33,6 +34,14 @@ _PERIOD_PATTERN = re.compile(
     rf"(?P<year>20\d{{2}}|\d{{2}})(?!\d)",
     re.IGNORECASE,
 )
+
+
+def normalize_month_label(month_label: str) -> str:
+    """Return the canonical three-letter month label (for example, ``Aug``)."""
+    month_number = _MONTHS.get(month_label.strip().casefold())
+    if month_number is None:
+        raise ValueError(f"Unrecognized month label: {month_label!r}")
+    return calendar.month_abbr[month_number]
 
 
 def check_source_directory(source_dir: str | Path, retailer: str = "") -> bool:

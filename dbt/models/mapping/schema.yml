@@ -6,4 +6,15 @@ models:
       - name: Key
         data_tests:
           - not_null
-          - unique
+          - unique:
+              config:
+                store_failures: true
+
+  - name: master_store_mapping
+    columns:
+      - name: Src_Store Num
+        quote: true
+        data_tests:
+          - not_null:
+              config:
+                store_failures: true
